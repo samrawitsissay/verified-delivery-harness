@@ -188,7 +188,7 @@ def describe() -> dict:
         "contract_version": "1",
         "name": "Verified Delivery Harness",
         "version": "0.1.0",
-        "repo_url": "",
+       "repo_url": "https://github.com/samrawitsissay/verified-delivery-harness",
         "harnesses": [],
         "models": []
     }
