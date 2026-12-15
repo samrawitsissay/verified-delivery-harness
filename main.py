@@ -1,3 +1,7 @@
+import hashlib
+import hmac
+import os
+import time
 import asyncio
 import json
 import sqlite3
@@ -404,7 +408,145 @@ def deliver(
         "served_by_version": served_by_version,
         "summary": summary
     }
+# --------------------------------------------------
+# 6. Factory v1 request authentication
+# --------------------------------------------------
 
+class RegistrationAuthMiddleware:
+    """Validate Sim Hours bearer authentication and HMAC signatures."""
+
+    def __init__(self, app):
+        self.app = app
+        self.secret = os.getenv("SIMHOURS_REGISTRATION_SECRET")
+        self.max_clock_skew = int(
+            os.getenv("SIMHOURS_MAX_CLOCK_SKEW", "300")
+        )
+        self.max_body_size = 4 * 1024 * 1024
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.lower(): value
+            for key, value in scope.get("headers", [])
+        }
+
+        def reject(status, message):
+            async def response():
+                body = json.dumps({"error": message}).encode()
+                await send({
+                    "type": "http.response.start",
+                    "status": status,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": body,
+                })
+            return response()
+
+        if not self.secret:
+            await reject(503, "Registration secret is not configured")
+            return
+
+        authorization = headers.get(b"authorization", b"").decode(
+            "latin-1"
+        )
+
+        if not hmac.compare_digest(
+            authorization,
+            f"Bearer {self.secret}"
+        ):
+            await reject(401, "Invalid bearer token")
+            return
+
+        signature_header = headers.get(
+            b"x-simhours-signature", b""
+        ).decode("latin-1")
+
+        try:
+            parts = dict(
+                item.split("=", 1)
+                for item in signature_header.split(",")
+            )
+            timestamp_text = parts["t"]
+            supplied_signature = parts["v1"]
+
+            if not timestamp_text.isdigit():
+                raise ValueError("Invalid timestamp")
+
+            timestamp = int(timestamp_text)
+
+            if len(supplied_signature) != 64:
+                raise ValueError("Invalid signature length")
+
+            int(supplied_signature, 16)
+
+        except (ValueError, KeyError):
+            await reject(401, "Invalid signature header")
+            return
+
+        if abs(time.time() - timestamp) > self.max_clock_skew:
+            await reject(401, "Request timestamp expired")
+            return
+
+        body = bytearray()
+
+        while True:
+            message = await receive()
+
+            if message["type"] == "http.disconnect":
+                return
+
+            if message["type"] != "http.request":
+                continue
+
+            body.extend(message.get("body", b""))
+
+            if len(body) > self.max_body_size:
+                await reject(413, "Request body too large")
+                return
+
+            if not message.get("more_body", False):
+                break
+
+        signed_content = timestamp_text.encode() + b"." + bytes(body)
+
+        expected_signature = hmac.new(
+            self.secret.encode(),
+            signed_content,
+            hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(
+            expected_signature,
+            supplied_signature.lower()
+        ):
+            await reject(401, "Invalid request signature")
+            return
+
+        # Replay the original request body to the MCP application.
+        body_sent = False
+
+        async def replay_receive():
+            nonlocal body_sent
+
+            if not body_sent:
+                body_sent = True
+                return {
+                    "type": "http.request",
+                    "body": bytes(body),
+                    "more_body": False,
+                }
+
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 # --------------------------------------------------
 # 6. Start the MCP server
 # --------------------------------------------------
@@ -427,7 +569,7 @@ if __name__ == "__main__":
         ),
         host="127.0.0.1",
     )
-
+    app = RegistrationAuthMiddleware(app)
     uvicorn.run(
         app,
         host="127.0.0.1",
