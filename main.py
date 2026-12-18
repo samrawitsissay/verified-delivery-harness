@@ -1,4 +1,4 @@
-import hashlib
+﻿import hashlib
 import hmac
 import os
 import time
@@ -8,11 +8,13 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 import threading
-import httpx2
+from starlette.responses import JSONResponse
+import httpx
+import uvicorn
+
 from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
-import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 # --------------------------------------------------
 # 1. Server configuration
@@ -43,7 +45,7 @@ async def call_world_tool(
         "Authorization": f"Bearer {token}"
     }
 
-    async with httpx2.AsyncClient(
+    async with httpx.AsyncClient(
         headers=headers,
         timeout=30.0
     ) as http_client:
@@ -86,6 +88,71 @@ async def call_world_tool(
                         return {"text": text_parts[0]}
 
                 return {"content": text_parts}
+            
+def get_app_connection(order: sqlite3.Row) -> tuple[str, str]:
+    """Get the live application connection from the stored order."""
+
+    world = json.loads(order["world_json"] or "{}")
+
+    mcp_url = world.get("mcp_url")
+    app_token = world.get("app_token")
+
+    if not mcp_url or not app_token:
+        raise ValueError(
+            "The order is missing its live application URL or app token."
+        )
+
+    if not order["release_json"]:
+        raise ValueError("This product has no registered release.")
+
+    return mcp_url, app_token
+
+async def call_app_tool(
+    order: sqlite3.Row,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Call a tool on the released Larkspur application."""
+
+    mcp_url, app_token = get_app_connection(order)
+
+    return await call_world_tool(
+        mcp_url,
+        app_token,
+        tool_name,
+        arguments or {}
+    ) 
+async def discover_app_tools(order: sqlite3.Row) -> list[dict[str, Any]]:
+    """Discover the tools exposed by the released application."""
+
+    mcp_url, app_token = get_app_connection(order)
+
+    async with httpx.AsyncClient(
+        headers={"Authorization": f"Bearer {app_token}"},
+        timeout=30.0
+    ) as http_client:
+
+        async with streamable_http_client(
+            mcp_url,
+            http_client=http_client
+        ) as (read_stream, write_stream):
+
+            async with ClientSession(
+                read_stream,
+                write_stream
+            ) as session:
+
+                await session.initialize()
+                result = await session.list_tools()
+
+                return [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.inputSchema
+                    }
+                    for tool in result.tools
+                ]              
 # --------------------------------------------------
 # 2. Persistent order storage
 # --------------------------------------------------
@@ -100,37 +167,49 @@ def get_connection():
 
 
 
+
 def update_order_status(
     order_id: str,
+    run_id: str,
     state: str,
     stage: str,
     note: str,
     release: dict[str, Any] | None = None
 ) -> None:
-    """Update the processing status of an order."""
+    """Update an order without crossing runs or erasing its release."""
+
+    release_json = (
+        json.dumps(release)
+        if release is not None
+        else None
+    )
 
     with get_connection() as connection:
-        connection.execute("""
+        connection.execute(
+            """
             UPDATE orders
             SET state = ?,
                 stage = ?,
                 note = ?,
-                release_json = ?
-            WHERE order_id = ?
-        """, (
-            state,
-            stage,
-            note,
-            json.dumps(release) if release is not None else None,
-            order_id
-        ))
+                release_json = COALESCE(?, release_json)
+            WHERE order_id = ? AND run_id = ?
+            """,
+            (
+                state,
+                stage,
+                note,
+                release_json,
+                order_id,
+                run_id
+            )
+        )
 
 
 def initialize_database():
     with get_connection() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS orders (
-                order_id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
                 product_id TEXT NOT NULL,
                 run_id TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -140,8 +219,37 @@ def initialize_database():
                 stage TEXT NOT NULL,
                 note TEXT NOT NULL,
                 release_json TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (run_id, order_id)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS webhook_events (
+                webhook_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'received',
+                result_json TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
+        """)
+        existing_webhook_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(webhook_events)"
+            )
+        }
+
+        if "event_id" not in existing_webhook_columns:
+            connection.execute(
+                "ALTER TABLE webhook_events ADD COLUMN event_id TEXT"
+            )
+
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_webhook_events_event_identity
+            ON webhook_events(event_type, event_id)
+            WHERE event_id IS NOT NULL
         """)
                 
         existing_columns = {
@@ -152,7 +260,8 @@ def initialize_database():
         new_columns = {
             "world_json": "TEXT",
             "virtual_now": "TEXT",
-            "model_gateway_json": "TEXT"
+            "model_gateway_json": "TEXT",
+            "response_json": "TEXT"
         }
 
         for column_name, column_type in new_columns.items():
@@ -160,7 +269,45 @@ def initialize_database():
                 connection.execute(
                     f"ALTER TABLE orders ADD COLUMN {column_name} {column_type}"
                 )
+        primary_keys = [
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(orders)")
+            if row["pk"]
+        ]
 
+        if primary_keys == ["order_id"]:
+            connection.execute("""
+                CREATE TABLE orders_new (
+                    order_id TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    request_text TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    release_json TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    world_json TEXT,
+                    virtual_now TEXT,
+                    model_gateway_json TEXT,
+                    response_json TEXT,
+                    PRIMARY KEY (run_id, order_id)
+                )
+            """)
+
+            connection.execute("""
+                INSERT INTO orders_new
+                SELECT order_id, product_id, run_id, kind,
+                       client_name, request_text, state, stage,
+                       note, release_json, created_at, world_json,
+                       virtual_now, model_gateway_json, response_json
+                FROM orders
+            """)
+
+            connection.execute("DROP TABLE orders")
+            connection.execute("ALTER TABLE orders_new RENAME TO orders")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS deliveries (
                 request_id TEXT PRIMARY KEY,
@@ -202,6 +349,7 @@ def describe() -> dict:
 # 4. Tool: submit_order
 # --------------------------------------------------
 
+
 @mcp.tool()
 def submit_order(
     order_id: str,
@@ -214,11 +362,7 @@ def submit_order(
     product_id: str = "",
     model_gateway: dict[str, Any] | None = None
 ) -> dict:
-    """
-    Accept a new product order or a change order.
-
-    Repeated order IDs are treated as the same order.
-    """
+    """Accept an order, using run-scoped duplicate protection."""
 
     if kind not in ("new_product", "change"):
         raise ValueError("kind must be 'new_product' or 'change'")
@@ -229,65 +373,72 @@ def submit_order(
     if kind == "change" and not product_id:
         raise ValueError("A change order requires an existing product_id")
 
-    # A new product receives an internal product ID.
     if kind == "new_product":
-        product_id = f"product-{order_id}"
+        product_id = f"product-{run_id}-{order_id}"
 
     with get_connection() as connection:
-
         existing = connection.execute(
-            "SELECT product_id FROM orders WHERE order_id = ?",
-            (order_id,)
+            """
+            SELECT product_id, response_json
+            FROM orders
+            WHERE order_id = ? AND run_id = ?
+            """,
+            (order_id, run_id)
         ).fetchone()
 
-        # Do not create a second order for a repeated order ID.
         if existing:
-            return {
+            if existing["response_json"]:
+                return json.loads(existing["response_json"])
+
+            response = {
                 "accepted": True,
                 "product_id": existing["product_id"],
-                "message": "This order was already accepted."
+                "message": "Order accepted and queued for processing."
             }
 
-        connection.execute("""
-            INSERT INTO orders (
-                order_id,
-                product_id,
-                run_id,
-                kind,
-                client_name,
-                request_text,
-                state,
-                stage,
-                note,
-                world_json,
-                virtual_now,
-                model_gateway_json
+            connection.execute(
+                """
+                UPDATE orders
+                SET response_json = ?
+                WHERE order_id = ? AND run_id = ?
+                """,
+                (json.dumps(response), order_id, run_id)
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            order_id,
-            product_id,
-            run_id,
-            kind,
-            client_name,
-            request_text,
-            "queued",
-            "queued",
-            "Order accepted and waiting for processing.",
-            json.dumps(world),
-            virtual_now,
-            json.dumps(model_gateway) if model_gateway is not None else None
-        ))
-    return {
-        "accepted": True,
-        "product_id": product_id,
-        "message": "Order accepted and queued for processing."
-    }
+            return response
 
+        response = {
+            "accepted": True,
+            "product_id": product_id,
+            "message": "Order accepted and queued for processing."
+        }
+
+        connection.execute(
+            """
+            INSERT INTO orders (
+                order_id, product_id, run_id, kind,
+                client_name, request_text, state, stage,
+                note, world_json, virtual_now,
+                model_gateway_json, response_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_id, product_id, run_id, kind,
+                client_name, request_text, "queued", "queued",
+                "Order accepted and waiting for processing.",
+                json.dumps(world),
+                virtual_now,
+                json.dumps(model_gateway) if model_gateway is not None else None,
+                json.dumps(response)
+            )
+        )
+
+    return response
 
 # --------------------------------------------------
 # 5. Tool: order_status
 # --------------------------------------------------
+
 
 @mcp.tool()
 def order_status(order_id: str) -> dict:
@@ -295,7 +446,7 @@ def order_status(order_id: str) -> dict:
 
     with get_connection() as connection:
         order = connection.execute(
-            "SELECT * FROM orders WHERE order_id = ?",
+            "SELECT * FROM orders WHERE order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (order_id,)
         ).fetchone()
 
@@ -304,27 +455,230 @@ def order_status(order_id: str) -> dict:
             "order_id": order_id,
             "state": "failed",
             "stage": "not_found",
-            "note": "No order with this ID was found.",
-            "release": None
+            "note": "No order with this ID was found."
         }
 
-    release = None
-
-    if order["release_json"]:
-        release = json.loads(order["release_json"])
-
-    return {
+    result = {
         "order_id": order["order_id"],
         "state": order["state"],
         "stage": order["stage"],
-        "note": order["note"],
-        "release": release
+        "note": order["note"]
+    }
+
+    if order["release_json"]:
+        release_data = json.loads(order["release_json"])
+
+        if isinstance(release_data, dict):
+            version = release_data.get("version")
+        else:
+            version = release_data
+
+        if isinstance(version, str) and version:
+            result["release"] = version
+
+    return result
+
+
+# --------------------------------------------------
+# Factory v1: Release and live-change registration
+# --------------------------------------------------
+
+def get_order_for_factory(order_id: str) -> sqlite3.Row:
+    """Retrieve an order only when its ID identifies one run."""
+
+    with get_connection() as connection:
+        orders = connection.execute(
+            """
+            SELECT *
+            FROM orders
+            WHERE order_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (order_id,)
+        ).fetchall()
+
+    if not orders:
+        raise ValueError(f"Order not found: {order_id}")
+
+    if len(orders) > 1:
+        raise ValueError(
+            f"Order ID '{order_id}' exists in multiple runs. "
+            "A run-specific lookup is required."
+        )
+
+    return orders[0]
+def get_released_order_for_product(
+    product_id: str
+) -> sqlite3.Row | None:
+    """Find the released application associated with a product."""
+
+    with get_connection() as connection:
+        orders = connection.execute(
+            """
+            SELECT *
+            FROM orders
+            WHERE product_id = ?
+              AND release_json IS NOT NULL
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (product_id,)
+        ).fetchall()
+
+    if not orders:
+        return None
+
+    if len(orders) > 1:
+        raise ValueError(
+            f"Product '{product_id}' has multiple released orders. "
+            "A run-specific selection is required."
+        )
+
+    return orders[0]
+def get_factory_connection(order: sqlite3.Row) -> tuple[str, str]:
+    """Read the Factory URL and token from the saved world configuration."""
+
+    world = json.loads(order["world_json"] or "{}")
+
+    mcp_url = world.get("mcp_url")
+    factory_token = world.get("factory_token")
+
+    if not mcp_url or not factory_token:
+        raise ValueError(
+            "The order is missing its Factory MCP URL or factory token."
+        )
+
+    return mcp_url, factory_token
+
+
+@mcp.tool()
+async def mark_build_complete(
+    order_id: str,
+    release: dict[str, Any]
+) -> dict:
+    """Register a completed product release with Sim Hours."""
+
+    order = get_order_for_factory(order_id)
+
+    if order["kind"] != "new_product":
+        raise ValueError(
+            "mark_build_complete is only for new-product orders."
+        )
+
+    version = release.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("The release must contain a version.")
+
+    release_data = dict(release)
+    release_data.setdefault("product_id", order["product_id"])
+
+    mcp_url, factory_token = get_factory_connection(order)
+
+    result = await call_world_tool(
+        mcp_url,
+        factory_token,
+        "mark_build_complete",
+        {
+            "order_id": order_id,
+            "release": release_data,
+        }
+    )
+
+    update_order_status(
+        order_id=order_id,
+        run_id=order["run_id"],
+        state="live",
+        stage="released",
+        note="Build completed and release registered with Sim Hours.",
+        release=release_data,
+    )
+
+    return {
+        "registered": True,
+        "order_id": order_id,
+        "product_id": order["product_id"],
+        "release": release_data,
+        "factory_result": result,
+    }
+
+
+@mcp.tool()
+async def report_change_live(
+    order_id: str,
+    version: str,
+    commit_sha: str = "",
+    endpoints: list[dict[str, Any]] | None = None
+) -> dict:
+    """Register a live change with Sim Hours."""
+
+    if not version.strip():
+        raise ValueError("A version is required.")
+
+    order = get_order_for_factory(order_id)
+
+    if order["kind"] != "change":
+        raise ValueError(
+            "report_change_live is only for change orders."
+        )
+
+    mcp_url, factory_token = get_factory_connection(order)
+
+    arguments: dict[str, Any] = {
+        "order_id": order_id,
+        "version": version,
+    }
+
+    if commit_sha:
+        arguments["commit_sha"] = commit_sha
+
+    if endpoints is not None:
+        arguments["endpoints"] = endpoints
+
+    result = await call_world_tool(
+        mcp_url,
+        factory_token,
+        "report_change_live",
+        arguments,
+    )
+
+    previous_release = {}
+    if order["release_json"]:
+        previous_release = json.loads(order["release_json"])
+
+    if not isinstance(previous_release, dict):
+        previous_release = {}
+
+    previous_release.update({
+        "version": version,
+        "product_id": order["product_id"],
+    })
+
+    if commit_sha:
+        previous_release["commit_sha"] = commit_sha
+
+    if endpoints is not None:
+        previous_release["endpoints"] = endpoints
+
+    update_order_status(
+        order_id=order_id,
+        run_id=order["run_id"],
+        state="live",
+        stage="change_live",
+        note="Change registered as live with Sim Hours.",
+        release=previous_release,
+    )
+
+    return {
+        "registered": True,
+        "order_id": order_id,
+        "product_id": order["product_id"],
+        "version": version,
+        "factory_result": result,
     }
 
 
 
 @mcp.tool()
-def deliver(
+async def deliver(
     product_id: str,
     request_id: str,
     kind: str,
@@ -350,12 +704,16 @@ def deliver(
         ).fetchone()
 
         if existing:
-            return {
+            response = {
                 "request_id": existing["request_id"],
                 "status": existing["status"],
-                "served_by_version": existing["served_by_version"],
                 "summary": existing["summary"]
             }
+
+            if existing["served_by_version"]:
+                response["served_by_version"] = existing["served_by_version"]
+
+            return response
 
         product = connection.execute(
             """
@@ -402,12 +760,17 @@ def deliver(
             summary
         ))
 
-    return {
-        "request_id": request_id,
-        "status": status,
-        "served_by_version": served_by_version,
-        "summary": summary
-    }
+        response = {
+            "request_id": request_id,
+            "status": status,
+            "summary": summary
+        }
+
+        if served_by_version:
+            response["served_by_version"] = served_by_version
+
+    return response
+
 # --------------------------------------------------
 # 6. Factory v1 request authentication
 # --------------------------------------------------
@@ -548,30 +911,245 @@ class RegistrationAuthMiddleware:
 
         await self.app(scope, replay_receive, send)
 # --------------------------------------------------
-# 6. Start the MCP server
+# --------------------------------------------------
+# 6. Sim Hours Relay worker
 # --------------------------------------------------
 
-if __name__ == "__main__":
+RELAY_URL = "https://simhours.10academy.org/api/mcp/relay"
+
+
+async def relay_call(session, tool_name, arguments):
+    result = await session.call_tool(tool_name, arguments)
+
+    if result.is_error:
+        raise RuntimeError(
+            f"Relay tool {tool_name} returned an error: "
+            f"{result.content}"
+        )
+
+    return result.structured_content or {}
+
+
+async def execute_factory_tool(tool_name, arguments):
+    tool = mcp._tool_manager.get_tool(tool_name)
+
+    if tool is None:
+        raise ValueError(f"Unknown Factory tool: {tool_name}")
+
+    validated = tool.fn_metadata.validate_arguments(arguments)
+
+    result = await tool.fn_metadata.call_fn(
+        tool.fn,
+        tool.is_async,
+        validated,
+        {},
+    )
+
+    if not isinstance(result, dict):
+        raise TypeError(
+            f"Factory tool {tool_name} did not return an object"
+        )
+
+    return result
+
+
+async def handle_relay_message(session, item):
+    message_id = item["message_id"]
+    kind = item.get("kind")
+
+    try:
+        if kind in ("call", "health"):
+            tool_name = item.get("tool")
+            arguments = item.get("args") or {}
+
+            if not tool_name:
+                raise ValueError("Relay message has no tool name")
+
+            tool_started = time.perf_counter()
+
+            output = await execute_factory_tool(
+                tool_name,
+                arguments,
+            )
+
+            tool_elapsed = time.perf_counter() - tool_started
+            print(
+                f"TIMING tool={tool_name} "
+                f"execution={tool_elapsed:.3f}s"
+            )
+
+        elif kind == "probe":
+            print("Received Relay probe:", item.get("request"))
+            output = {"ok": True}
+
+        elif kind == "webhook":
+            print(
+                "Received Relay webhook:",
+                item.get("type"),
+                item.get("webhook_id"),
+            )
+            print("Webhook body:", item.get("body"))
+            output = {"received": True}
+
+        else:
+            raise ValueError(f"Unsupported Relay message kind: {kind}")
+
+        encoded = json.dumps(output, ensure_ascii=False).encode("utf-8")
+
+        if b"\x00" in encoded:
+            raise ValueError("Reply contains a NUL character")
+
+        if len(encoded) > 65536:
+            raise ValueError("Reply exceeds the 64 KiB limit")
+
+        reply = await relay_call(
+            session,
+            "endpoint_reply",
+            {
+                "message_id": message_id,
+                "output": output,
+            },
+        )
+
+        print("Reply status:", reply)
+
+    except Exception as exc:
+        print(f"Message {message_id} failed: {exc}")
+
+        try:
+            reply = await relay_call(
+                session,
+                "endpoint_reply",
+                {
+                    "message_id": message_id,
+                    "error": {
+                        "code": "handler_error",
+                        "message": str(exc)[:500],
+                    },
+                },
+            )
+            print("Error reply status:", reply)
+
+        except Exception as reply_error:
+            print("Could not send error reply:", reply_error)
+
+
+async def run_relay():
+    relay_key = os.environ.get("SIMHOURS_RELAY_KEY")
+
+    if not relay_key:
+        raise RuntimeError(
+            "SIMHOURS_RELAY_KEY environment variable is missing"
+        )
+
+    headers = {
+        "Authorization": f"Bearer {relay_key}"
+    }
+
+    while True:
+        try:
+            print("Connecting to Sim Hours Relay...")
+
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=30,
+            ) as client:
+
+                async with streamable_http_client(
+                    RELAY_URL,
+                    http_client=client,
+                ) as (read_stream, write_stream):
+
+                    async with ClientSession(
+                        read_stream,
+                        write_stream,
+                    ) as session:
+
+                        await session.initialize()
+                        print("Relay connection established.")
+
+                        while True:
+                            response = await relay_call(
+                                session,
+                                "endpoint_inbox_next",
+                                {"wait_s": 20},
+                            )
+
+                            item = response.get("item")
+
+                            if item is None:
+                                continue
+
+                            message_id = item.get("message_id")
+
+                            if not message_id:
+                                print("Received message without message_id")
+                                continue
+
+                            print(
+                                "Received message:",
+                                item.get("kind"),
+                                item.get("tool"),
+                                message_id,
+                            )
+
+                            ack_started = time.perf_counter()
+
+                            ack = await relay_call(
+                                session,
+                                "endpoint_inbox_ack",
+                                {"message_id": message_id},
+                            )
+                            
+
+                            ack_elapsed = time.perf_counter() - ack_started
+                            print(f"TIMING acknowledgement={ack_elapsed:.3f}s")
+
+                            print("Acknowledgement:", ack)
+
+                            if not ack.get("acked", False):
+                                print("Message was not acknowledged.")
+                                continue
+
+                            await handle_relay_message(
+                                session,
+                                item,
+                            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            print("Relay connection error:", exc)
+            print("Retrying in 3 seconds...")
+            await asyncio.sleep(3)
+
+
+async def health(request):
+    return JSONResponse({"status": "ok"})
+
+
+async def main():
     app = mcp.streamable_http_app(
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=[
-                "127.0.0.1:*",
-                "localhost:*",
-                "lucky-comics-reply.loca.lt",
-                "lucky-comics-reply.loca.lt:*",
-            ],
-            allowed_origins=[
-                "http://127.0.0.1:*",
-                "http://localhost:*",
-                "https://lucky-comics-reply.loca.lt",
-            ],
-        ),
-        host="127.0.0.1",
+        host="0.0.0.0",
+        streamable_http_path="/mcp",
     )
-    app = RegistrationAuthMiddleware(app)
-    uvicorn.run(
+    app.add_route("/health", health, methods=["GET"])
+
+    config = uvicorn.Config(
         app,
-        host="127.0.0.1",
-        port=8000,
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        log_level=mcp.settings.log_level.lower(),
     )
+    server = uvicorn.Server(config)
+
+    await asyncio.gather(
+        server.serve(),
+        run_relay(),
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
