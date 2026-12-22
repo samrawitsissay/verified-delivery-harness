@@ -96,6 +96,7 @@ def execute_recorded_stage(
     from build_pipeline import start_stage, finish_stage
     from stage_guard import check_stage_permission, enforce_stage_limit
     from budget_guard import reserve_stage_budget
+    from budget_approval import request_budget_increase_for_stage
 
     check_stage_permission(run_id)
 
@@ -126,6 +127,29 @@ def execute_recorded_stage(
             estimated_cost_usd,
         )
     except Exception as exc:
+        approval_request = None
+
+        if "exceeds remaining budget" in str(exc).lower():
+            try:
+                approval_request = request_budget_increase_for_stage(
+                    get_connection,
+                    run_id,
+                    started["stage_run_id"],
+                    estimated_cost_usd,
+                )
+            except Exception as approval_error:
+                print(
+                    "Could not create budget approval request:",
+                    approval_error,
+                )
+
+        error_message = f"Budget reservation failed: {str(exc)[:1400]}"
+        if approval_request:
+            error_message += (
+                f" Pending approval request: "
+                f"{approval_request['request_id']}"
+            )
+
         finish_stage(
             get_connection,
             started["stage_run_id"],
@@ -133,7 +157,7 @@ def execute_recorded_stage(
             outcome="blocked",
             cost_usd="0",
             cost_status="known",
-            error=f"Budget reservation failed: {str(exc)[:1800]}",
+            error=error_message[:1800],
         )
         raise
 

@@ -125,3 +125,52 @@ def test_budget_reservation_failure_blocks_stage_before_model_call(monkeypatch):
     assert records["outcome"] == "blocked"
     assert records["cost_status"] == "known"
     assert records["cost_usd"] == "0"
+
+def test_over_budget_stage_creates_pending_approval_request(monkeypatch):
+    monkeypatch.setenv("MODEL_EXECUTION_ENABLED", "true")
+    records = {}
+    requests = []
+
+    def fake_start(*args, **kwargs):
+        return {"stage_run_id": "approval-stage", "started_clock": 0}
+
+    def fake_finish(*args, **kwargs):
+        records.update(kwargs)
+
+    def reject_reservation(*args, **kwargs):
+        raise PermissionError("Estimated cost exceeds remaining budget")
+
+    def fake_approval(*args, **kwargs):
+        requests.append(kwargs)
+        return {"request_id": "approval-request-1", "status": "pending"}
+
+    with (
+        patch("build_pipeline.start_stage", fake_start),
+        patch("build_pipeline.finish_stage", fake_finish),
+        patch("stage_guard.check_stage_permission"),
+        patch("stage_guard.enforce_stage_limit"),
+        patch("budget_guard.reserve_stage_budget", reject_reservation),
+        patch(
+            "budget_approval.request_budget_increase_for_stage",
+            fake_approval,
+        ),
+        patch("stage_runner.run_model_stage") as model,
+    ):
+        try:
+            execute_recorded_stage(
+                lambda: FakeConnection(),
+                "test-run",
+                "test-order",
+                "test-product",
+                "analyse",
+                "test context",
+                estimated_cost_usd="0.10",
+            )
+            assert False, "Expected budget reservation to fail"
+        except PermissionError as exc:
+            assert "exceeds remaining budget" in str(exc)
+
+    assert len(requests) == 1
+    assert records["outcome"] == "blocked"
+    assert "approval-request-1" in records["error"]
+    model.assert_not_called()

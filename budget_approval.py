@@ -73,3 +73,34 @@ def create_budget_approval_request(
         "requested_budget_usd": str(amount),
         "status": "pending",
     }
+
+def request_budget_increase_for_stage(
+    get_connection,
+    run_id,
+    stage_run_id,
+    estimated_cost_usd,
+):
+    from decimal import Decimal
+
+    with get_connection() as connection:
+        row = connection.execute("""
+            SELECT budget_usd
+            FROM run_budgets
+            WHERE run_id = ?
+        """, (run_id,)).fetchone()
+
+    if row is None:
+        raise PermissionError("No budget configured for this run.")
+
+    requested = (
+        Decimal(str(row["budget_usd"]))
+        + Decimal(str(estimated_cost_usd))
+    )
+
+    return create_budget_approval_request(
+        get_connection,
+        run_id,
+        str(requested),
+        f"Stage {stage_run_id} exceeded the remaining budget. "
+        f"Estimated stage cost: USD {estimated_cost_usd}.",
+    )
