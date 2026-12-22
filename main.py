@@ -1,12 +1,16 @@
-﻿import hashlib
+﻿from release_gate import require_release_approval
+from order_worker import process_queued_orders
+import hashlib
 import hmac
 import os
 import time
 import asyncio
 import json
 import sqlite3
+import psycopg
+from psycopg.rows import dict_row
 from pathlib import Path
-from typing import Any
+from typing import Any,Mapping
 import threading
 from starlette.responses import JSONResponse
 import httpx
@@ -89,7 +93,7 @@ async def call_world_tool(
 
                 return {"content": text_parts}
             
-def get_app_connection(order: sqlite3.Row) -> tuple[str, str]:
+def get_app_connection(order: Mapping[str, Any]) -> tuple[str, str]:
     """Get the live application connection from the stored order."""
 
     world = json.loads(order["world_json"] or "{}")
@@ -108,7 +112,7 @@ def get_app_connection(order: sqlite3.Row) -> tuple[str, str]:
     return mcp_url, app_token
 
 async def call_app_tool(
-    order: sqlite3.Row,
+    order: Mapping[str, Any],
     tool_name: str,
     arguments: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -122,7 +126,7 @@ async def call_app_tool(
         tool_name,
         arguments or {}
     ) 
-async def discover_app_tools(order: sqlite3.Row) -> list[dict[str, Any]]:
+async def discover_app_tools(order: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Discover the tools exposed by the released application."""
 
     mcp_url, app_token = get_app_connection(order)
@@ -160,14 +164,78 @@ async def discover_app_tools(order: sqlite3.Row) -> list[dict[str, Any]]:
 DATABASE_PATH = Path(__file__).with_name("harness.db")
 
 
+class DatabaseConnection:
+    """Provide compatible SQL execution for SQLite and PostgreSQL."""
+
+    def __init__(self, connection, is_postgres=False):
+        self.connection = connection
+        self.is_postgres = is_postgres
+
+    def execute(self, sql, parameters=()):
+        if self.is_postgres:
+            sql = sql.replace("?", "%s")
+
+        return self.connection.execute(sql, parameters)
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return self.connection.__exit__(
+                exc_type, exc_value, traceback
+            )
+        finally:
+            if not self.is_postgres:
+                self.connection.close()
+
+
 def get_connection():
+    database_url = os.getenv("DATABASE_URL")
+
+    if database_url:
+        connection = psycopg.connect(
+            database_url,
+            row_factory=dict_row
+        )
+        return DatabaseConnection(connection, is_postgres=True)
+
     connection = sqlite3.connect(DATABASE_PATH)
     connection.row_factory = sqlite3.Row
-    return connection
+    return DatabaseConnection(connection)
+def store_webhook_event(
+    webhook_id: str,
+    event_type: str,
+    body: dict[str, Any],
+    event_id: str | None = None,
+) -> bool:
+    """Persist a Relay webhook once, using both available identities."""
 
+    if not webhook_id:
+        raise ValueError("Webhook is missing webhook_id")
 
+    if not event_type:
+        raise ValueError("Webhook is missing event type")
 
+    body_json = json.dumps(body, ensure_ascii=False)
 
+    with get_connection() as connection:
+        result = connection.execute(
+            """
+            INSERT INTO webhook_events (
+                webhook_id,
+                event_type,
+                body_json,
+                event_id
+            )
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
+            """,
+            (webhook_id, event_type, body_json, event_id),
+        )
+
+        return result.rowcount == 1
 def update_order_status(
     order_id: str,
     run_id: str,
@@ -205,7 +273,150 @@ def update_order_status(
         )
 
 
+def initialize_discovery_tables(connection):
+    """Create persistent storage for discovery and product specifications."""
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS discovery_messages (
+            message_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            persona_id TEXT NOT NULL,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS product_molds (
+            mold_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            mold_json TEXT NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (run_id, order_id, version)
+        )
+    """)
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS build_stage_runs (
+            stage_run_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            product_id TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            harness TEXT,
+            model TEXT,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd TEXT NOT NULL DEFAULT '0',
+            cost_status TEXT NOT NULL DEFAULT 'unknown',
+            started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TIMESTAMP,
+            duration_ms INTEGER,
+            outcome TEXT NOT NULL DEFAULT 'running',
+            commit_sha TEXT,
+            error TEXT
+        )
+    """)
+
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_build_stage_runs_order
+        ON build_stage_runs(run_id, order_id, stage)
+    """)
+
+
 def initialize_database():
+    if os.getenv("DATABASE_URL"):
+        with get_connection() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS orders (
+                    order_id TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    request_text TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    release_json TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    world_json TEXT,
+                    virtual_now TEXT,
+                    model_gateway_json TEXT,
+                    response_json TEXT,
+                    PRIMARY KEY (run_id, order_id)
+                )
+            """)
+
+            connection.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS world_json TEXT
+            """)
+            connection.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS virtual_now TEXT
+            """)
+            connection.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS model_gateway_json TEXT
+            """)
+            connection.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS response_json TEXT
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    webhook_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    body_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'received',
+                    result_json TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    event_id TEXT
+                )
+            """)
+
+            connection.execute("""
+                ALTER TABLE webhook_events
+                ADD COLUMN IF NOT EXISTS event_id TEXT
+            """)
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_webhook_events_event_identity
+                ON webhook_events(event_type, event_id)
+                WHERE event_id IS NOT NULL
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    request_id TEXT PRIMARY KEY,
+                    product_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    virtual_now TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    served_by_version TEXT,
+                    summary TEXT NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            initialize_discovery_tables(connection)
+
+            connection.execute("""
+                ALTER TABLE build_stage_runs
+                ADD COLUMN IF NOT EXISTS cost_status
+                TEXT NOT NULL DEFAULT 'unknown'
+            """)
+
+        return
+
     with get_connection() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS orders (
@@ -322,6 +533,20 @@ def initialize_database():
             )
         """)
 
+        initialize_discovery_tables(connection)
+
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(build_stage_runs)"
+            )
+        }
+
+        if "cost_status" not in columns:
+            connection.execute("""
+                ALTER TABLE build_stage_runs
+                ADD COLUMN cost_status TEXT NOT NULL DEFAULT 'unknown'
+            """)
 
 
 initialize_database()
@@ -421,6 +646,7 @@ def submit_order(
                 model_gateway_json, response_json
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (run_id, order_id) DO NOTHING
             """,
             (
                 order_id, product_id, run_id, kind,
@@ -432,7 +658,17 @@ def submit_order(
                 json.dumps(response)
             )
         )
+        saved_order = connection.execute(
+            """
+            SELECT response_json
+            FROM orders
+            WHERE order_id = ? AND run_id = ?
+            """,
+            (order_id, run_id)
+        ).fetchone()
 
+        if saved_order and saved_order["response_json"]:
+            response = json.loads(saved_order["response_json"])
     return response
 
 # --------------------------------------------------
@@ -446,7 +682,7 @@ def order_status(order_id: str) -> dict:
 
     with get_connection() as connection:
         order = connection.execute(
-            "SELECT * FROM orders WHERE order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            "SELECT * FROM orders WHERE order_id = ? ORDER BY created_at DESC, run_id DESC, order_id DESC LIMIT 1",
             (order_id,)
         ).fetchone()
 
@@ -483,7 +719,7 @@ def order_status(order_id: str) -> dict:
 # Factory v1: Release and live-change registration
 # --------------------------------------------------
 
-def get_order_for_factory(order_id: str) -> sqlite3.Row:
+def get_order_for_factory(order_id: str) -> Mapping[str, Any]:
     """Retrieve an order only when its ID identifies one run."""
 
     with get_connection() as connection:
@@ -492,7 +728,7 @@ def get_order_for_factory(order_id: str) -> sqlite3.Row:
             SELECT *
             FROM orders
             WHERE order_id = ?
-            ORDER BY created_at DESC, rowid DESC
+            ORDER BY created_at DESC, run_id DESC, order_id DESC
             """,
             (order_id,)
         ).fetchall()
@@ -509,7 +745,7 @@ def get_order_for_factory(order_id: str) -> sqlite3.Row:
     return orders[0]
 def get_released_order_for_product(
     product_id: str
-) -> sqlite3.Row | None:
+) -> Mapping[str, Any] | None:
     """Find the released application associated with a product."""
 
     with get_connection() as connection:
@@ -519,7 +755,7 @@ def get_released_order_for_product(
             FROM orders
             WHERE product_id = ?
               AND release_json IS NOT NULL
-            ORDER BY created_at DESC, rowid DESC
+            ORDER BY created_at DESC, run_id DESC, order_id DESC
             """,
             (product_id,)
         ).fetchall()
@@ -534,7 +770,7 @@ def get_released_order_for_product(
         )
 
     return orders[0]
-def get_factory_connection(order: sqlite3.Row) -> tuple[str, str]:
+def get_factory_connection(order: Mapping[str, Any]) -> tuple[str, str]:
     """Read the Factory URL and token from the saved world configuration."""
 
     world = json.loads(order["world_json"] or "{}")
@@ -548,6 +784,23 @@ def get_factory_connection(order: sqlite3.Row) -> tuple[str, str]:
         )
 
     return mcp_url, factory_token
+
+
+async def call_factory_tool(
+    order: Mapping[str, Any],
+    tool_name: str,
+    arguments: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Call a tool on the Sim Hours Factory MCP server."""
+
+    mcp_url, factory_token = get_factory_connection(order)
+
+    return await call_world_tool(
+        mcp_url,
+        factory_token,
+        tool_name,
+        arguments or {}
+    )
 
 
 @mcp.tool()
@@ -570,6 +823,13 @@ async def mark_build_complete(
 
     release_data = dict(release)
     release_data.setdefault("product_id", order["product_id"])
+
+    evaluation_id = require_release_approval(
+        order["run_id"],
+        order["product_id"],
+    )
+
+    release_data["acceptance_evaluation_id"] = evaluation_id
 
     mcp_url, factory_token = get_factory_connection(order)
 
@@ -696,7 +956,8 @@ async def deliver(
     payload_json = json.dumps(payload, sort_keys=True)
 
     with get_connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        if hasattr(connection, "is_postgres") and not connection.is_postgres:
+            connection.execute("BEGIN IMMEDIATE")
 
         existing = connection.execute(
             "SELECT * FROM deliveries WHERE request_id = ?",
@@ -749,6 +1010,7 @@ async def deliver(
                 summary
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (request_id) DO NOTHING
         """, (
             request_id,
             product_id,
@@ -760,17 +1022,20 @@ async def deliver(
             summary
         ))
 
+        saved = connection.execute(
+            "SELECT * FROM deliveries WHERE request_id = ?",
+            (request_id,)
+        ).fetchone()
+
         response = {
-            "request_id": request_id,
-            "status": status,
-            "summary": summary
+            "request_id": saved["request_id"],
+            "status": saved["status"],
+            "summary": saved["summary"]
         }
 
-        if served_by_version:
-            response["served_by_version"] = served_by_version
-
+        if saved["served_by_version"]:
+            response["served_by_version"] = saved["served_by_version"]
     return response
-
 # --------------------------------------------------
 # 6. Factory v1 request authentication
 # --------------------------------------------------
@@ -983,13 +1248,43 @@ async def handle_relay_message(session, item):
             output = {"ok": True}
 
         elif kind == "webhook":
-            print(
-                "Received Relay webhook:",
-                item.get("type"),
-                item.get("webhook_id"),
+            webhook_id = item.get("webhook_id")
+            event_type = item.get("type")
+            body = item.get("body") or {}
+
+            if not isinstance(body, dict):
+                raise ValueError("Webhook body must be a JSON object")
+
+            event_data = body.get("data") or {}
+
+            if not isinstance(event_data, dict):
+                raise ValueError("Webhook data must be a JSON object")
+
+            event_id = (
+                event_data.get("approval_id")
+                or event_data.get("refund_id")
+                or event_data.get("event_id")
+                or body.get("event_id")
             )
-            print("Webhook body:", item.get("body"))
-            output = {"received": True}
+
+            stored = store_webhook_event(
+                webhook_id=webhook_id,
+                event_type=event_type,
+                body=body,
+                event_id=str(event_id) if event_id is not None else None,
+            )
+
+            print(
+                "Relay webhook:",
+                event_type,
+                "stored:" if stored else "duplicate:",
+                webhook_id,
+                "event_id:",
+                event_id,
+            )
+
+            # Relay requires an empty object for webhook replies.
+            output = {}
 
         else:
             raise ValueError(f"Unsupported Relay message kind: {kind}")
@@ -1147,6 +1442,7 @@ async def main():
     await asyncio.gather(
         server.serve(),
         run_relay(),
+        process_queued_orders(),
     )
 
 

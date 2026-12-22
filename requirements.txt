@@ -1,2 +1,3 @@
 mcp[cli]==2.3.0
 httpx
+psycopg[binary]==3.2.13
