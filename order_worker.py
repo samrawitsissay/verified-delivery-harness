@@ -122,6 +122,31 @@ def evaluate_discovery_mold(get_connection, order):
         return True
 
 
+def mark_build_waiting(get_connection, order):
+    """Move a discovery-ready order out of the claimable queue."""
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE orders
+            SET state = 'build_waiting',
+                stage = 'build_waiting',
+                note = ?
+            WHERE run_id = ?
+              AND order_id = ?
+              AND state = 'discovering'
+              AND stage = 'discovery_ready'
+            """,
+            (
+                "Discovery passed with conservative defaults. "
+                "Build execution is waiting for verified budget, "
+                "approval, and model-execution safeguards. "
+                "No model call or release has occurred.",
+                order["run_id"],
+                order["order_id"],
+            )
+        )
+
+
 async def process_queued_orders():
     """Claim eligible orders and enforce the discovery completeness gate."""
     from main import get_connection
@@ -150,9 +175,10 @@ async def process_queued_orders():
                     order["order_id"]
                 )
             else:
+                mark_build_waiting(get_connection, order)
                 logger.info(
-                    "Order %s passed the discovery gate. "
-                    "Build pipeline is not yet implemented.",
+                    "Order %s passed discovery and is waiting for "
+                    "verified execution safeguards.",
                     order["order_id"]
                 )
 

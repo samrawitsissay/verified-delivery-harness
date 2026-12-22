@@ -41,6 +41,14 @@ def run_model_stage(
         {"role": "user", "content": context},
     ]
 
+    import os
+
+    if os.getenv("MODEL_EXECUTION_ENABLED", "false").lower() != "true":
+        raise RuntimeError(
+            "Model execution is disabled. Set MODEL_EXECUTION_ENABLED=true "
+            "only after budget and release safeguards are verified."
+        )
+
     response = groq_chat_completion(messages)
     choices = response.get("choices", [])
 
@@ -78,6 +86,13 @@ def execute_recorded_stage(
     model: str | None = None,
     maximum_stages: int = 4,
 ) -> dict[str, Any]:
+    import os
+
+    if os.getenv("MODEL_EXECUTION_ENABLED", "false").lower() != "true":
+        raise RuntimeError(
+            "Model execution is disabled. No stage or budget reservation was created."
+        )
+
     from build_pipeline import start_stage, finish_stage
     from stage_guard import check_stage_permission, enforce_stage_limit
     from budget_guard import reserve_stage_budget

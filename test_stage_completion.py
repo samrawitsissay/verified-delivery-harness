@@ -23,7 +23,8 @@ class FakeCursor:
         return {"total": 0}
 
 
-def test_successful_model_stage_is_completed():
+def test_successful_model_stage_is_completed(monkeypatch):
+    monkeypatch.setenv('MODEL_EXECUTION_ENABLED', 'true')
     records = {}
 
     def fake_start(*args, **kwargs):
@@ -80,7 +81,8 @@ def test_completed_is_valid_ledger_outcome():
     assert "completed" in VALID_OUTCOMES
     assert "passed" in VALID_OUTCOMES
 
-def test_budget_reservation_failure_blocks_stage_before_model_call():
+def test_budget_reservation_failure_blocks_stage_before_model_call(monkeypatch):
+    monkeypatch.setenv('MODEL_EXECUTION_ENABLED', 'true')
     records = {}
 
     def fake_start(*args, **kwargs):
